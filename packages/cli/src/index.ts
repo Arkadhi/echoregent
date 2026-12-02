@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { EchoRegent, type MemorySettings } from '@arkadhi/echoregent-core'
 import { startProxy } from './proxy.js'
@@ -10,7 +11,7 @@ import { runMcp } from './mcp.js'
 const help = `EchoRegent 0.4.0 — local token management layer & continual LLM-Wiki memory engine
 
   echoregent wrap codex [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [-- <codex arguments>]
-  echoregent proxy [--port 8787] [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [--local-token SECRET]
+  echoregent proxy [--port 8787] [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [--local-token SECRET] [--meter-file PATH] [--replay-store PATH]
   echoregent doctor [--url http://127.0.0.1:8787] [--probe --model NAME]
   echoregent mcp [--memory off|ephemeral|file --memory-dir PATH --retention-days N --project PATH --session ID]
   echoregent models
@@ -19,6 +20,8 @@ const help = `EchoRegent 0.4.0 — local token management layer & continual LLM-
 Provider: ECHOREGENT_UPSTREAM (default https://api.openai.com/v1; supports /v1/responses, /v1/chat/completions, /v1/messages)
 API key: ECHOREGENT_PROVIDER_KEY or OPENAI_API_KEY
 Memory defaults off; file mode requires --memory-dir and --retention-days.
+Usage meter: /health shows provider-reported tokens; --meter-file appends counts only (no content) as JSONL.
+Replay store: hashes only, default ~/.echoregent/replay.jsonl; keeps compressed history byte-identical across restarts.
 History compaction defaults off; --compact-history factors older repeated wording and duplicate turns.
 Wrap uses per-launch Codex configuration; exiting reverses setup.
 `
@@ -36,6 +39,7 @@ async function main() {
     'project-memory': { type: 'boolean', default: false },
     'auto-memory': { type: 'boolean', default: false },
     memory: { type: 'string', default: 'off' }, 'memory-dir': { type: 'string' },
+    'replay-store': { type: 'string' }, 'meter-file': { type: 'string' },
     'retention-days': { type: 'string' }, project: { type: 'string' }, session: { type: 'string' },
     probe: { type: 'boolean' }, model: { type: 'string' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'V' },
   } })
@@ -77,6 +81,8 @@ async function main() {
     adaptiveCompression: values['adaptive-compression'],
     projectWideMemory: values['project-memory'],
     autoLearnMemory: values['auto-memory'],
+    // Hashes of past compressions, so a restart never re-sends cached history differently.
+    replayStorePath: values['replay-store'] ?? join(homedir(), '.echoregent', 'replay.jsonl'),
   } as any)
   const scope = { project: resolve(values.project ?? process.cwd()), session: values.session ?? randomUUID() }
   if (command === 'wrap') {
@@ -88,7 +94,7 @@ async function main() {
   if (command === 'proxy') {
     const port = Number(values.port ?? 8787)
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Port must be an integer from 0 to 65535')
-    const proxy = await startProxy({ upstream, port, engine, scope: memory.mode === 'off' ? undefined : scope, localToken })
+    const proxy = await startProxy({ upstream, port, engine, scope: memory.mode === 'off' ? undefined : scope, localToken, meterFile: values['meter-file'] })
     console.error(`EchoRegent proxy: ${proxy.baseUrl}; memory ${memory.mode}; telemetry off`)
     let closing = false
     const close = async () => { if (closing) return; closing = true; await proxy.close() }

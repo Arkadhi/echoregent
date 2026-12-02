@@ -1,9 +1,66 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
+import { appendFileSync } from 'node:fs'
 import { EchoRegent, type MemoryScope } from '@arkadhi/echoregent-core'
 
-export interface ProxyOptions { upstream: string; port?: number; engine?: EchoRegent; scope?: MemoryScope; localToken?: string }
-export interface ProxyStats { requests: number; compressed: number; protected: number; errors: number }
+export interface ProxyOptions { upstream: string; port?: number; engine?: EchoRegent; scope?: MemoryScope; localToken?: string; meterFile?: string }
+/** Token counts the provider reported, normalised: input is uncached input only. */
+export interface UsageTotals { metered: number; input: number; cacheWrite: number; cacheRead: number; output: number }
+export interface ProxyStats { requests: number; compressed: number; protected: number; errors: number; passthrough: number; usage: UsageTotals }
+
+type Usage = Omit<UsageTotals, 'metered'>
+
+/** Reads provider usage from a response copy. Never changes the bytes sent to the client. */
+export function usageFrom(payload: any): Usage | undefined {
+  const u = payload?.message?.usage ?? payload?.response?.usage ?? payload?.usage
+  if (!u || typeof u !== 'object') return undefined
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  if ('prompt_tokens' in u || 'completion_tokens' in u) {
+    const cached = n(u.prompt_tokens_details?.cached_tokens)
+    return { input: n(u.prompt_tokens) - cached, cacheWrite: 0, cacheRead: cached, output: n(u.completion_tokens) }
+  }
+  if ('input_tokens_details' in u || ('input_tokens' in u && !('cache_read_input_tokens' in u) && !('cache_creation_input_tokens' in u) && 'total_tokens' in u)) {
+    const cached = n(u.input_tokens_details?.cached_tokens)
+    return { input: n(u.input_tokens) - cached, cacheWrite: 0, cacheRead: cached, output: n(u.output_tokens) }
+  }
+  return { input: n(u.input_tokens), cacheWrite: n(u.cache_creation_input_tokens), cacheRead: n(u.cache_read_input_tokens), output: n(u.output_tokens) }
+}
+
+class UsageMeter {
+  private buffer = ''
+  private size = 0
+  private usage: Usage | undefined
+  private readonly decoder = new TextDecoder()
+  constructor(private readonly sse: boolean) {}
+  feed(chunk: Uint8Array) {
+    this.size += chunk.length
+    if (this.size > 32 * 1024 * 1024) return
+    this.buffer += this.decoder.decode(chunk, { stream: true })
+    if (!this.sse) return
+    let cut: number
+    while ((cut = this.buffer.indexOf('\n')) >= 0) {
+      const line = this.buffer.slice(0, cut).trim()
+      this.buffer = this.buffer.slice(cut + 1)
+      if (line.startsWith('data:')) this.take(line.slice(5).trim())
+    }
+  }
+  private take(text: string) {
+    if (!text || text === '[DONE]') return
+    let event: any
+    try { event = JSON.parse(text) } catch { return }
+    const found = usageFrom(event)
+    if (!found) return
+    // Anthropic streams input and cache counts first and the final output count last.
+    this.usage = this.usage && event?.type === 'message_delta'
+      ? { ...this.usage, output: found.output || this.usage.output }
+      : this.usage && !found.input && !found.cacheRead && !found.cacheWrite ? { ...this.usage, output: found.output } : found
+  }
+  finish(): Usage | undefined {
+    if (!this.sse) { try { return usageFrom(JSON.parse(this.buffer)) } catch { return undefined } }
+    this.take(this.buffer.trim().replace(/^data:/, '').trim())
+    return this.usage
+  }
+}
 
 const hopHeaders = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length', 'accept-encoding', 'content-encoding'])
 
@@ -28,8 +85,55 @@ export async function startProxy(options: ProxyOptions) {
   if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.search || target.hash) throw new Error('Upstream must be an HTTP(S) base URL without credentials, query or fragment')
   target.pathname = target.pathname.replace(/\/+$/, '')
   const engine = options.engine ?? new EchoRegent()
-  const stats: ProxyStats = { requests: 0, compressed: 0, protected: 0, errors: 0 }
+  const stats: ProxyStats = { requests: 0, compressed: 0, protected: 0, errors: 0, passthrough: 0, usage: { metered: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0 } }
+  const record = (route: string, model: unknown, usage: Usage | undefined) => {
+    if (!usage) return
+    stats.usage.metered++
+    stats.usage.input += usage.input; stats.usage.cacheWrite += usage.cacheWrite
+    stats.usage.cacheRead += usage.cacheRead; stats.usage.output += usage.output
+    if (options.meterFile) {
+      try { appendFileSync(options.meterFile, JSON.stringify({ time: new Date().toISOString(), route, model: typeof model === 'string' ? model : undefined, ...usage }) + '\n', { mode: 0o600 }) } catch { /* the meter never breaks a request */ }
+    }
+  }
   const active = new Set<AbortController>()
+  const upstreamUrl = (route: string, search = '') => {
+    const endpoint = new URL(target)
+    const basePath = target.pathname.replace(/\/+$/, '')
+    endpoint.pathname = basePath.endsWith('/v1') ? `${basePath}${route.slice('/v1'.length)}` : `${basePath}${route}`
+    endpoint.search = search
+    return endpoint
+  }
+  const forwardHeaders = (req: IncomingMessage, isJson: boolean) => {
+    const headers = new Headers()
+    const extraHopHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((name) => name.trim()))
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (value !== undefined && !hopHeaders.has(name) && !extraHopHeaders.has(name) && !name.startsWith('x-echoregent-')) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
+    }
+    if (isJson) headers.set('content-type', 'application/json')
+    return headers
+  }
+  const relay = async (response: Response, res: ServerResponse, onUsage: ((usage: Usage | undefined) => void) | undefined) => {
+    res.statusCode = response.status
+    for (const [name, value] of response.headers) if (!hopHeaders.has(name)) res.setHeader(name, value)
+    if (!response.body) { res.end(); return }
+    const meter = onUsage && response.ok ? new UsageMeter(String(response.headers.get('content-type')).includes('event-stream')) : undefined
+    // Forward bytes incrementally; the meter reads a copy and never reorders events.
+    for await (const chunk of response.body as any as AsyncIterable<Uint8Array>) {
+      meter?.feed(chunk)
+      if (!res.write(chunk)) await new Promise<void>((resolveDrain, reject) => {
+        const cleanup = () => { res.off('drain', drained); res.off('close', closed); res.off('error', failed) }
+        const drained = () => { cleanup(); resolveDrain() }
+        const closed = () => { cleanup(); reject(new Error('Client disconnected')) }
+        const failed = (error: Error) => { cleanup(); reject(error) }
+        res.once('drain', drained)
+        res.once('close', closed)
+        res.once('error', failed)
+        if (res.destroyed) closed()
+      })
+    }
+    res.end()
+    if (meter && onUsage) onUsage(meter.finish())
+  }
   const server = createServer(async (req, res) => {
     let url: URL
     try { url = new URL(req.url ?? '/', 'http://127.0.0.1') }
@@ -48,13 +152,25 @@ export async function startProxy(options: ProxyOptions) {
     const route = url.pathname.replace(/\/$/, '')
     const providerRoute = route === '/v1/responses' || route === '/v1/chat/completions' || route === '/v1/messages'
     const localRoute = ['/compress', '/classify', '/memory/remember', '/memory/recall', '/memory/update', '/memory/forget', '/memory/purge'].includes(route)
-    if (req.method !== 'POST' || (!providerRoute && !localRoute)) { json(res, 404, { error: 'Unsupported route' }); return }
+    // Other provider routes (count_tokens, models, files...) go upstream untouched.
+    const passthrough = !localRoute && !(providerRoute && req.method === 'POST') && (route === '/v1' || route.startsWith('/v1/'))
+    if (!passthrough && (req.method !== 'POST' || (!providerRoute && !localRoute))) { json(res, 404, { error: 'Unsupported route' }); return }
     const controller = new AbortController()
     active.add(controller)
     res.on('close', () => { if (!res.writableFinished) controller.abort() })
     try {
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') { json(res, 415, { error: 'Compressed request bodies are unsupported' }); return }
       const original = await readBody(req)
+      if (passthrough) {
+        stats.passthrough++
+        const response = await fetch(upstreamUrl(route, url.search), {
+          method: req.method, headers: forwardHeaders(req, false),
+          body: ['GET', 'HEAD'].includes(req.method ?? 'GET') ? undefined : new Uint8Array(original),
+          signal: controller.signal, redirect: 'manual',
+        })
+        await relay(response, res, undefined)
+        return
+      }
       let body: Record<string, any>
       try { body = JSON.parse(original.toString('utf8')) } catch { json(res, 400, { error: 'Invalid JSON' }); return }
       if (!body || typeof body !== 'object' || Array.isArray(body)) { json(res, 400, { error: 'JSON object required' }); return }
@@ -81,43 +197,15 @@ export async function startProxy(options: ProxyOptions) {
       stats.requests++
       if (result.changed) stats.compressed++
       if (result.policy.protected) stats.protected++
-      const headers = new Headers()
-      const extraHopHeaders = new Set(String(req.headers.connection ?? '').toLowerCase().split(',').map((name) => name.trim()))
-      for (const [name, value] of Object.entries(req.headers)) {
-        if (value !== undefined && !hopHeaders.has(name) && !extraHopHeaders.has(name) && !name.startsWith('x-echoregent-')) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
-      }
-      headers.set('content-type', 'application/json')
-      const endpoint = new URL(target)
-      const basePath = target.pathname.replace(/\/+$/, '')
-      endpoint.pathname = basePath.endsWith('/v1')
-        ? `${basePath}${route.slice('/v1'.length)}`
-        : `${basePath}${route}`
-      endpoint.search = url.search
-      const response = await fetch(endpoint, {
-        method: 'POST', headers, body: result.changed ? JSON.stringify(result.request) : new Uint8Array(original),
+      const response = await fetch(upstreamUrl(route, url.search), {
+        method: 'POST', headers: forwardHeaders(req, true), body: result.changed ? JSON.stringify(result.request) : new Uint8Array(original),
         signal: controller.signal, redirect: 'manual',
       })
-      res.statusCode = response.status
-      for (const [name, value] of response.headers) if (!hopHeaders.has(name)) res.setHeader(name, value)
       res.setHeader('x-echoregent-compressed', String(result.changed))
       res.setHeader('x-echoregent-protected', String(result.policy.protected))
       res.setHeader('x-echoregent-reason', result.reason)
       res.setHeader('x-echoregent-characters-removed', String(result.charactersRemoved))
-      if (!response.body) { res.end(); return }
-      // Forward SSE bytes incrementally; never parse/reorder tool events or usage.
-      for await (const chunk of response.body as any as AsyncIterable<Uint8Array>) {
-        if (!res.write(chunk)) await new Promise<void>((resolveDrain, reject) => {
-          const cleanup = () => { res.off('drain', drained); res.off('close', closed); res.off('error', failed) }
-          const drained = () => { cleanup(); resolveDrain() }
-          const closed = () => { cleanup(); reject(new Error('Client disconnected')) }
-          const failed = (error: Error) => { cleanup(); reject(error) }
-          res.once('drain', drained)
-          res.once('close', closed)
-          res.once('error', failed)
-          if (res.destroyed) closed()
-        })
-      }
-      res.end()
+      await relay(response, res, (usage) => record(route, body.model, usage))
     } catch (error) {
       // Codex closes the SSE connection after response.completed. Cancellation
       // is expected client behavior and must not count as a middleware failure.
