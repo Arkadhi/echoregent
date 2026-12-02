@@ -4,26 +4,36 @@ import { appendFileSync } from 'node:fs'
 import { EchoRegent, type MemoryScope } from '@arkadhi/echoregent-core'
 
 export interface ProxyOptions { upstream: string; port?: number; engine?: EchoRegent; scope?: MemoryScope; localToken?: string; meterFile?: string }
-/** Token counts the provider reported, normalised: input is uncached input only. */
-export interface UsageTotals { metered: number; input: number; cacheWrite: number; cacheRead: number; output: number }
+/**
+ * Token counts the provider reported, normalised so each token sits in exactly one price class:
+ * input is uncached input only; cacheWrite is every write, and cacheWrite5m/cacheWrite1h split
+ * Anthropic writes by lifetime (they bill differently). OpenAI does not report write lifetime.
+ */
+export interface UsageTotals { metered: number; unmetered: number; input: number; cacheWrite: number; cacheWrite5m: number; cacheWrite1h: number; cacheRead: number; output: number }
 export interface ProxyStats { requests: number; compressed: number; protected: number; errors: number; passthrough: number; usage: UsageTotals }
 
-type Usage = Omit<UsageTotals, 'metered'>
+type Usage = Omit<UsageTotals, 'metered' | 'unmetered'>
 
 /** Reads provider usage from a response copy. Never changes the bytes sent to the client. */
 export function usageFrom(payload: any): Usage | undefined {
   const u = payload?.message?.usage ?? payload?.response?.usage ?? payload?.usage
   if (!u || typeof u !== 'object') return undefined
   const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-  if ('prompt_tokens' in u || 'completion_tokens' in u) {
-    const cached = n(u.prompt_tokens_details?.cached_tokens)
-    return { input: n(u.prompt_tokens) - cached, cacheWrite: 0, cacheRead: cached, output: n(u.completion_tokens) }
+  // OpenAI: cached and written tokens are part of the input total, each at its own rate.
+  const openai = (total: unknown, details: any, output: unknown): Usage => {
+    const cacheRead = n(details?.cached_tokens)
+    const cacheWrite = n(details?.cache_write_tokens)
+    return { input: Math.max(0, n(total) - cacheRead - cacheWrite), cacheWrite, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead, output: n(output) }
   }
-  if ('input_tokens_details' in u || ('input_tokens' in u && !('cache_read_input_tokens' in u) && !('cache_creation_input_tokens' in u) && 'total_tokens' in u)) {
-    const cached = n(u.input_tokens_details?.cached_tokens)
-    return { input: n(u.input_tokens) - cached, cacheWrite: 0, cacheRead: cached, output: n(u.output_tokens) }
-  }
-  return { input: n(u.input_tokens), cacheWrite: n(u.cache_creation_input_tokens), cacheRead: n(u.cache_read_input_tokens), output: n(u.output_tokens) }
+  if ('prompt_tokens' in u || 'completion_tokens' in u) return openai(u.prompt_tokens, u.prompt_tokens_details, u.completion_tokens)
+  if ('input_tokens_details' in u || ('input_tokens' in u && !('cache_read_input_tokens' in u) && !('cache_creation_input_tokens' in u) && 'total_tokens' in u)) return openai(u.input_tokens, u.input_tokens_details, u.output_tokens)
+  // Anthropic: input_tokens already excludes cache reads and writes.
+  const cacheWrite = n(u.cache_creation_input_tokens)
+  const split = u.cache_creation && typeof u.cache_creation === 'object'
+  const cacheWrite1h = split ? n(u.cache_creation.ephemeral_1h_input_tokens) : 0
+  // Without the split, Anthropic's default lifetime is 5 minutes.
+  const cacheWrite5m = split ? n(u.cache_creation.ephemeral_5m_input_tokens) : cacheWrite
+  return { input: n(u.input_tokens), cacheWrite, cacheWrite5m, cacheWrite1h, cacheRead: n(u.cache_read_input_tokens), output: n(u.output_tokens) }
 }
 
 class UsageMeter {
@@ -85,14 +95,14 @@ export async function startProxy(options: ProxyOptions) {
   if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.search || target.hash) throw new Error('Upstream must be an HTTP(S) base URL without credentials, query or fragment')
   target.pathname = target.pathname.replace(/\/+$/, '')
   const engine = options.engine ?? new EchoRegent()
-  const stats: ProxyStats = { requests: 0, compressed: 0, protected: 0, errors: 0, passthrough: 0, usage: { metered: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0 } }
-  const record = (route: string, model: unknown, usage: Usage | undefined) => {
-    if (!usage) return
+  const stats: ProxyStats = { requests: 0, compressed: 0, protected: 0, errors: 0, passthrough: 0, usage: { metered: 0, unmetered: 0, input: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 } }
+  const record = (route: string, model: unknown, usage: Usage | undefined, requestId: string | undefined) => {
+    // A successful provider response with no readable usage is counted, so totals never look complete when they are not.
+    if (!usage) { stats.usage.unmetered++; return }
     stats.usage.metered++
-    stats.usage.input += usage.input; stats.usage.cacheWrite += usage.cacheWrite
-    stats.usage.cacheRead += usage.cacheRead; stats.usage.output += usage.output
+    for (const key of ['input', 'cacheWrite', 'cacheWrite5m', 'cacheWrite1h', 'cacheRead', 'output'] as const) stats.usage[key] += usage[key]
     if (options.meterFile) {
-      try { appendFileSync(options.meterFile, JSON.stringify({ time: new Date().toISOString(), route, model: typeof model === 'string' ? model : undefined, ...usage }) + '\n', { mode: 0o600 }) } catch { /* the meter never breaks a request */ }
+      try { appendFileSync(options.meterFile, JSON.stringify({ time: new Date().toISOString(), route, model: typeof model === 'string' ? model : undefined, requestId, ...usage }) + '\n', { mode: 0o600 }) } catch { /* the meter never breaks a request */ }
     }
   }
   const active = new Set<AbortController>()
@@ -112,7 +122,7 @@ export async function startProxy(options: ProxyOptions) {
     if (isJson) headers.set('content-type', 'application/json')
     return headers
   }
-  const relay = async (response: Response, res: ServerResponse, onUsage: ((usage: Usage | undefined) => void) | undefined) => {
+  const relay = async (response: Response, res: ServerResponse, onUsage: ((usage: Usage | undefined, requestId: string | undefined) => void) | undefined) => {
     res.statusCode = response.status
     for (const [name, value] of response.headers) if (!hopHeaders.has(name)) res.setHeader(name, value)
     if (!response.body) { res.end(); return }
@@ -132,7 +142,8 @@ export async function startProxy(options: ProxyOptions) {
       })
     }
     res.end()
-    if (meter && onUsage) onUsage(meter.finish())
+    // Provider request ids let a user reconcile the meter with the invoice.
+    if (meter && onUsage) onUsage(meter.finish(), response.headers.get('request-id') ?? response.headers.get('x-request-id') ?? undefined)
   }
   const server = createServer(async (req, res) => {
     let url: URL
@@ -205,7 +216,7 @@ export async function startProxy(options: ProxyOptions) {
       res.setHeader('x-echoregent-protected', String(result.policy.protected))
       res.setHeader('x-echoregent-reason', result.reason)
       res.setHeader('x-echoregent-characters-removed', String(result.charactersRemoved))
-      await relay(response, res, (usage) => record(route, body.model, usage))
+      await relay(response, res, (usage, requestId) => record(route, body.model, usage, requestId))
     } catch (error) {
       // Codex closes the SSE connection after response.completed. Cancellation
       // is expected client behavior and must not count as a middleware failure.

@@ -118,13 +118,31 @@ describe('proxy passthrough', () => {
 })
 
 describe('usage meter', () => {
+  it('counts a successful response with no usage as unmetered', async () => {
+    const upstream = await fixture((_req, res) => { res.setHeader('content-type', 'application/json'); res.end('{"id":"no-usage"}') })
+    const proxy = await startProxy({ upstream: upstream.url })
+    try {
+      await (await fetch(`${proxy.baseUrl}/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-x', messages: [{ role: 'user', content: 'hi' }] }) })).text()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(proxy.stats.usage.metered).toBe(0)
+      expect(proxy.stats.usage.unmetered).toBe(1)
+    } finally { await proxy.close(); await upstream.close() }
+  })
+
   it('reads each provider shape', () => {
+    // Anthropic without the lifetime split: the default lifetime is 5 minutes.
     expect(usageFrom({ usage: { input_tokens: 3, cache_creation_input_tokens: 100, cache_read_input_tokens: 5000, output_tokens: 7 } }))
-      .toEqual({ input: 3, cacheWrite: 100, cacheRead: 5000, output: 7 })
+      .toEqual({ input: 3, cacheWrite: 100, cacheWrite5m: 100, cacheWrite1h: 0, cacheRead: 5000, output: 7 })
+    // Anthropic 5-minute and 1-hour writes bill differently and must stay apart.
+    expect(usageFrom({ usage: { input_tokens: 2, output_tokens: 5, cache_read_input_tokens: 300, cache_creation_input_tokens: 700, cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 500 } } }))
+      .toEqual({ input: 2, cacheWrite: 700, cacheWrite5m: 200, cacheWrite1h: 500, cacheRead: 300, output: 5 })
     expect(usageFrom({ usage: { prompt_tokens: 1200, completion_tokens: 9, prompt_tokens_details: { cached_tokens: 1024 } } }))
-      .toEqual({ input: 176, cacheWrite: 0, cacheRead: 1024, output: 9 })
+      .toEqual({ input: 176, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 1024, output: 9 })
     expect(usageFrom({ type: 'response.completed', response: { usage: { input_tokens: 2000, input_tokens_details: { cached_tokens: 1500 }, output_tokens: 30, total_tokens: 2030 } } }))
-      .toEqual({ input: 500, cacheWrite: 0, cacheRead: 1500, output: 30 })
+      .toEqual({ input: 500, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 1500, output: 30 })
+    // OpenAI GPT-5.6+: written tokens are inside input_tokens and bill at the write rate, not as ordinary input.
+    expect(usageFrom({ response: { usage: { input_tokens: 2400, output_tokens: 100, total_tokens: 2500, input_tokens_details: { cached_tokens: 1600, cache_write_tokens: 400 } } } }))
+      .toEqual({ input: 400, cacheWrite: 400, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 1600, output: 100 })
     expect(usageFrom({ type: 'ping' })).toBeUndefined()
   })
 
@@ -138,6 +156,7 @@ describe('usage meter', () => {
     ]
     const upstream = await fixture((_req, res) => {
       res.setHeader('content-type', 'text/event-stream')
+      res.setHeader('request-id', 'req_abc')
       // Split mid-line to prove the parser buffers across chunks.
       const all = stream.join('')
       res.write(all.slice(0, 70)); res.write(all.slice(70, 300)); res.end(all.slice(300))
@@ -148,9 +167,9 @@ describe('usage meter', () => {
       const response = await fetch(`${proxy.baseUrl}/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-x', stream: true, messages: [{ role: 'user', content: 'hello there' }] }) })
       expect(await response.text()).toBe(stream.join(''))
       await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(proxy.stats.usage).toEqual({ metered: 1, input: 4, cacheWrite: 200, cacheRead: 9000, output: 55 })
+      expect(proxy.stats.usage).toEqual({ metered: 1, unmetered: 0, input: 4, cacheWrite: 200, cacheWrite5m: 200, cacheWrite1h: 0, cacheRead: 9000, output: 55 })
       const line = JSON.parse(readFileSync(meterFile, 'utf8').trim())
-      expect(line).toMatchObject({ route: '/v1/messages', model: 'claude-x', input: 4, cacheWrite: 200, cacheRead: 9000, output: 55 })
+      expect(line).toMatchObject({ route: '/v1/messages', model: 'claude-x', requestId: 'req_abc', input: 4, cacheWrite: 200, cacheRead: 9000, output: 55 })
       expect(JSON.stringify(line)).not.toContain('hello there')
       const health = await (await fetch(proxy.baseUrl.replace('/v1', '/health'))).json()
       expect(health.stats.usage.cacheRead).toBe(9000)
@@ -171,7 +190,7 @@ describe('usage meter', () => {
       const resp = await fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-x', input: 'hi', stream: true }) })
       expect(await resp.text()).toBe(responsesStream)
       await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(proxy.stats.usage).toEqual({ metered: 2, input: 476 + 952, cacheWrite: 0, cacheRead: 1024 + 2048, output: 32 })
+      expect(proxy.stats.usage).toEqual({ metered: 2, unmetered: 0, input: 476 + 952, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 1024 + 2048, output: 32 })
     } finally { await proxy.close(); await upstream.close() }
   })
 })
