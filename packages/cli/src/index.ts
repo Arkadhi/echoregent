@@ -7,11 +7,13 @@ import { EchoRegent, type MemorySettings } from '@arkadhi/echoregent-core'
 import { startProxy } from './proxy.js'
 import { wrapCodex } from './codex.js'
 import { runMcp } from './mcp.js'
+import { runAudit } from './audit.js'
 
 const help = `EchoRegent 0.4.0 — local token management layer & continual LLM-Wiki memory engine
 
   echoregent wrap codex [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [-- <codex arguments>]
   echoregent proxy [--port 8787] [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [--local-token SECRET] [--meter-file PATH] [--replay-store PATH]
+  echoregent audit [--dir PATH ...] [--since-days N] [--price-as MODEL] [--json]
   echoregent doctor [--url http://127.0.0.1:8787] [--probe --model NAME]
   echoregent mcp [--memory off|ephemeral|file --memory-dir PATH --retention-days N --project PATH --session ID]
   echoregent models
@@ -24,6 +26,7 @@ Usage meter: /health shows provider-reported tokens; --meter-file appends counts
 Replay store: hashes only, default ~/.echoregent/replay.jsonl; keeps compressed history byte-identical across restarts.
 History compaction defaults off; --compact-history factors older repeated wording and duplicate turns.
 Wrap uses per-launch Codex configuration; exiting reverses setup.
+Audit reads Claude Code logs (default ~/.claude/projects) offline and prices them under each cache policy.
 `
 
 async function main() {
@@ -41,6 +44,7 @@ async function main() {
     memory: { type: 'string', default: 'off' }, 'memory-dir': { type: 'string' },
     'replay-store': { type: 'string' }, 'meter-file': { type: 'string' },
     'retention-days': { type: 'string' }, project: { type: 'string' }, session: { type: 'string' },
+    dir: { type: 'string', multiple: true }, 'since-days': { type: 'string' }, 'price-as': { type: 'string' }, json: { type: 'boolean', default: false },
     probe: { type: 'boolean' }, model: { type: 'string' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'V' },
   } })
   if (values.version) { console.log('0.4.0'); return }
@@ -49,6 +53,12 @@ async function main() {
   const upstream = values.upstream ?? process.env.ECHOREGENT_UPSTREAM ?? 'https://api.openai.com/v1'
   const key = process.env.ECHOREGENT_PROVIDER_KEY ?? process.env.OPENAI_API_KEY
   const localToken = values['local-token'] ?? process.env.ECHOREGENT_LOCAL_TOKEN
+  if (command === 'audit') {
+    const sinceDays = values['since-days'] === undefined ? undefined : Number(values['since-days'])
+    if (sinceDays !== undefined && !(sinceDays > 0)) throw new Error('--since-days must be a positive number')
+    console.log(await runAudit({ dirs: values.dir, json: values.json, priceAs: values['price-as'], sinceDays }))
+    return
+  }
   if (command === 'unwrap') { console.log('Wrap makes no persistent client edits. Exit the wrapped client to stop its proxy; no configuration needs restoring.'); return }
   if (command === 'models') { console.log('Rules only. No model weights are installed, downloaded, or required. Optional model integrations are not shipped in 0.4.0; see MODEL_LICENSES.md.'); return }
   if (command === 'doctor') {
