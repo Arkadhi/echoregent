@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
-  POLICIES, buildReport, calibrate, costliestMisses, groupThreads, ingestLine, loadRequests, pricesFor, simulate,
+  POLICIES, LOGGED_POLICY, fitModel, replay, emptyModel, buildReport, calibrate, costliestMisses, groupThreads, ingestLine, loadRequests, pricesFor, simulate,
   type LoggedRequest,
 } from '../../packages/cli/src/audit'
 
@@ -176,7 +176,68 @@ describe('calibration and misses', () => {
   })
 })
 
+describe('chains, shared prefix and real breaks', () => {
+  it('a request to another model in the same thread does not evict the first model\'s cache', () => {
+    const { threads } = threadsOf([
+      line({ id: '1', min: 0, w1: 100_000 }),
+      line({ id: '2', min: 1, w1: 5_000, model: 'claude-haiku-5-5' }),
+      line({ id: '3', min: 2, ctxRead: 100_000, w1: 2_000 }),
+    ])
+    const { written } = replay(threads, POLICIES.B, {}, emptyModel())
+    expect(written.get('3')).toBe(2_000)
+  })
+
+  it('after repeated compactions, continues the live chain, not a dead one from an earlier cycle', () => {
+    // cycle 1 grows to 900k, compacts to 100k, cycle 2 grows past 890k; the old 900k chain is dead.
+    const { threads } = threadsOf([
+      line({ id: 'a1', min: 0, w1: 890_000 }),
+      line({ id: 'a2', min: 1, ctxRead: 890_000, w1: 10_000 }),
+      line({ id: 'b1', min: 200, w1: 100_000 }),
+      line({ id: 'b2', min: 201, ctxRead: 100_000, w1: 795_000 }),
+      line({ id: 'b3', min: 202, ctxRead: 895_000, w1: 4_000 }),
+    ])
+    const { written } = replay(threads, POLICIES.B, {}, emptyModel())
+    expect(written.get('b2')).toBe(795_000)
+    expect(written.get('b3')).toBe(4_000)
+  })
+
+  it('a new session reads the shared prefix another live session keeps warm', () => {
+    const lines = [line({ id: 'x0', min: -1, w1: 30_000, session: 'warm' })]
+    for (let i = 0; i < 5; i++) lines.push(line({ id: `c${i}`, min: i * 120, ctxRead: 30_000, w1: 70_000, session: `s${i}` }))
+    const { threads } = threadsOf(lines)
+    const model = fitModel(threads)
+    expect(model.shared.get('main|claude-opus-5-5')).toBe(30_000)
+    // keep one session warm across the others' start times
+    const warm = threadsOf([...lines, ...Array.from({ length: 10 }, (_, k) => line({ id: `w${k}`, min: k * 50, ctxRead: 30_000, w1: 1, session: 'warm' }))]).threads
+    const { written } = replay(warm, POLICIES.B, {}, model)
+    expect(written.get('c2')).toBe(70_000)
+  })
+
+  it('a real break inside a warm cache is carried into every policy', () => {
+    const { threads } = threadsOf([
+      line({ id: '1', min: 0, w1: 100_000 }),
+      line({ id: '2', min: 1, ctxRead: 40_000, w1: 61_000 }), // prefix changed at 40k
+    ])
+    const model = fitModel(threads)
+    expect(model.cap.get('2')).toBe(40_000)
+    for (const p of [POLICIES.A, POLICIES.B, POLICIES.F]) expect(replay(threads, p, {}, model).written.get('2')).toBe(61_000)
+    expect(calibrate(threads, -Infinity, model).writeRatio).toBe(1)
+  })
+})
+
 describe('report', () => {
+  it('--since-days keeps the cache warm across the cutoff and counts only requests after it', () => {
+    // 1h thread: request at 0 min warms the cache, request at 30 min reads it. Cut at 20 min.
+    const { reqs } = threadsOf([line({ id: '1', min: 0, w1: 100_000 }), line({ id: '2', min: 30, ctxRead: 100_000, w1: 5_000 })])
+    const now = T0 / 60_000 + 40
+    const r = buildReport(reqs, 1, { sinceDays: 20 / 1440, now })
+    expect(r.requests).toBe(1)
+    expect(r.calibration.readRatio).toBe(1)
+    expect(r.calibration.writeRatio).toBe(1)
+    const B = r.policies.find((p) => p.key === 'B')!
+    expect(B.all.total).toBeCloseTo(100_000 * 0.2 / 1e6 + 5_000 * 8 / 1e6, 10)
+  })
+
   it('prices unknown models as Opus 5.5 and lists them', () => {
     expect(pricesFor('claude-unknown-9').known).toBe(false)
     const { reqs } = threadsOf([line({ id: '1', min: 0, w1: 1000, model: 'claude-unknown-9' })])

@@ -1,8 +1,8 @@
 # EchoRegent cache autopilot: product requirements
 
-EchoRegent will first ship as a cache-lifetime controller for Claude Code API-key users, launched through a read-only audit of their own logs. The controller changes no byte the model reads, so it cannot lose a task. On the owner's 44 days of real Claude Code traffic, priced at API-key rates, it cuts the bill by 32.1% against Claude Code's default, and by 26.4% on the second half of the window.
+EchoRegent will first ship as a cache-lifetime controller for Claude Code API-key users, launched through a read-only audit of their own logs. The controller changes no byte the model reads, so it cannot lose a task. On the owner's 44 days of real Claude Code traffic, priced at API-key rates, it cuts the bill by 29.9% against Claude Code's default, and by 24.5% on the second half of the window.
 
-Most of that saving comes from a setting Anthropic already ships. `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` alone gives 27.4% (22.1% on the second half). The controller's own share is the gap above that setting: 4.3 points on the second half. That gap is the product's whole case, and it rests on one user's pause pattern until outside users run the audit.
+Most of that saving comes from a setting Anthropic already ships. `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` alone gives 26.0% (21.2% on the second half). The controller's own share is the gap above that setting: 3.3 points on the second half, just above the 3-point bar the live test sets for shipping it. That gap is the product's whole case, and it rests on one user's pause pattern until outside users run the audit.
 
 Status: owner decision of 2026-12-03 ("Audit + controller"). Source analysis: council round 1 solver report, `echoregent-research/reports/council-r1/r1-opus-solver.md`.
 
@@ -60,25 +60,30 @@ A new real request cancels pending pings. Subagents stay on 5 minutes because th
 
 ## Measured on the owner's logs
 
-Run on 2026-12-06 with `echoregent audit --dir ~/.claude-shared-history/projects --price-as claude-opus-5-5`: 33,255 requests, 392 threads, 44.2 days.
+Run on 2026-12-06 with `echoregent audit --dir ~/.claude-shared-history/projects --price-as claude-opus-5-5`: 33,295 requests, 392 threads, 44.2 days.
 
 | Policy | All days | Saving | Second half |
 |---|---:|---:|---:|
-| A. API-key default, every write 5 minutes | $6,216.96 | baseline | baseline |
-| B. `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` | $4,513.37 | 27.4% | 22.1% |
-| C. Kompressor-style: 1 hour after a pause, tool-wait pings | $4,589.21 | 26.2% | 20.8% |
-| D. 1 hour plus idle pings every 55 minutes, at most 4 | $4,259.57 | 31.5% | 25.6% |
-| F. EchoRegent controller | $4,224.01 | 32.1% | 26.4% |
+| A. API-key default, every write 5 minutes | $6,214.54 | baseline | baseline |
+| B. `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` | $4,599.04 | 26.0% | 21.2% |
+| C. Kompressor-style: 1 hour after a pause, tool-wait pings | $4,674.54 | 24.8% | 19.8% |
+| D. 1 hour plus idle pings every 55 minutes, at most 4 | $4,390.89 | 29.3% | 23.7% |
+| F. EchoRegent controller | $4,354.16 | 29.9% | 24.5% |
 
-How these were checked:
+These numbers replace the council report's (B 28.3%, F 33.0%, 29.2% on the held-out half). The council replay matched logged cache writes to within 0.1%, but that agreement was two errors of about 10% each cancelling out:
 
-- **Replay check.** Replaying the TTL each thread actually used reproduces 100.0% of logged cache reads and 100.3% of logged writes.
-- **Parity with the solver's Python replay.** On the same logs, the two agree within 0.3% on every policy total, and the second-half savings match to one decimal. The small gap comes from one deliberate change: the TypeScript port never reuses more tokens than the current request holds.
-- **Unit tests.** 17 hand-computed cases in `audit/tests/cache-audit.test.ts`. Breaking the ping refresh makes 2 of them fail; letting a 1-hour request reuse a 5-minute entry makes 1 fail. That second rule is an assumption the billing probe settles, and no shipped policy reaches it, because a pause long enough to switch TTL has already expired the 5-minute entry.
+- **It ignored the shared prefix.** A new session, or one after compaction, still reads the system prompt and tools from cache, because other sessions keep that prefix warm. The fitted size is 27,691 tokens on Opus 5.5 main threads and 9,198 on Sonnet 5.5. Without it, every cold start was priced as a full rewrite. Cold starts are most common under the 5-minute default, so this overstated policy A and every saving measured against it.
+- **It missed real cache breaks inside a warm cache.** 12.7% of logged writes (371 requests) come from a changed prompt prefix that timing cannot explain. The audit now carries each break into every policy: no policy may reuse past the point where the real prefix broke.
 
-The council report of 2026-12-02 gave 33.0% and 29.2% for F. Today's numbers are lower because the log window moved: Claude Code deletes old transcripts, and 4 newer days were added.
+The audit also replays one cache chain per model in each thread, because each model has its own cache and Claude Code interleaves requests to a second model.
 
-The audit also found that switching models mid-session cost $215 in rewrites over the window, since each model has its own cache. That is a finding for the audit's output, not for the controller.
+How the replay was checked:
+
+- **Replay check.** Replaying each thread's logged TTL reproduces 104.8% of logged cache writes. The leftover 4.9% are writes the replay adds that the logs do not have, mostly full-context reads after gaps of many hours. Those happen when a session is resumed or forked from another log file, which timestamps cannot reveal. Priced as 1-hour writes, the leftover is worth at most $90.13, 1.5% of policy A, so a policy difference above 1.5 points is real.
+- **Unit tests.** 22 hand-computed cases in `audit/tests/cache-audit.test.ts`. Each rule has a test that fails when the rule is broken: the ping refresh, the 1-hour-only reuse, one chain per model, choosing the chain with the longest live prefix after a compaction, the shared prefix, and the break caps.
+- **One assumption the billing probe settles.** The audit assumes a 1-hour request cannot reuse a live 5-minute entry. No shipped policy reaches that case, because a pause long enough to switch TTL has already expired the 5-minute entry.
+
+The audit found two other costs the controller cannot fix. Idle gaps over an hour cost $583.66 in rewrites over the window. Switching models mid-session cost $215.35, since the new model starts with a cold cache.
 
 ## How we decide: the $300 eval
 
@@ -97,7 +102,7 @@ The kill rule for this product follows the owner's decision of 2026-12-03. A cha
 
 | Week | Work | Done when |
 |---|---|---|
-| 1 | `echoregent audit` with the replay check | Done 2026-12-06: reproduces the solver's numbers within 0.3% |
+| 1 | `echoregent audit` with the replay check | Done 2026-12-06, with a corrected replay (see above) |
 | 2 | TTL rewrite, hash gate and header pass-through in the proxy; billing-probe script | Stage 1 passes all 8 checks |
 | 3 | Ping scheduler, cap fitting, ping budget, cancel on new request | A 24-hour soak with zero hash mismatches |
 | 4 | Stage 2; publish the audit with its result as the headline | The stage 2 rule is applied as written |
@@ -106,7 +111,7 @@ The kill rule for this product follows the owner's decision of 2026-12-03. A cha
 
 ## What would make this wrong
 
-- **Most of the saving is a native setting.** 27.4 of the 32.1 points come from one env var. If stage 2 shows F within 1 point of B, the controller adds nothing a user cannot get alone.
+- **Most of the saving is a native setting.** 26.0 of the 29.9 points come from one env var. If stage 2 shows F within 1 point of B, the controller adds nothing a user cannot get alone.
 - **One user's timing.** Capping every context at 150k tokens keeps the ranking (B 20.0%, F 25.0% in the solver's run), but nobody else's pause pattern has been measured.
 - **Anthropic can change the default.** It already gives subscriptions the 1-hour cache.
 - **Pings spend money while the user is away.** Kompressor chose not to send them for that reason. The budget cap and the meter must make this visible.
