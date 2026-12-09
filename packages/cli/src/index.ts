@@ -13,7 +13,7 @@ const help = `EchoRegent 0.4.0 — local token management layer & continual LLM-
 
   echoregent wrap codex [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [-- <codex arguments>]
   echoregent proxy [--port 8787] [--upstream URL] [--compact-history] [--inject-memory] [--adaptive-compression] [--auto-memory] [--project-memory] [--local-token SECRET] [--meter-file PATH] [--replay-store PATH]
-  echoregent audit [--dir PATH ...] [--since-days N] [--price-as MODEL] [--json]
+  echoregent audit [--dir PATH ...] [--since-days N] [--until YYYY-MM-DD] [--price-as MODEL] [--json | --share]
   echoregent doctor [--url http://127.0.0.1:8787] [--probe --model NAME]
   echoregent mcp [--memory off|ephemeral|file --memory-dir PATH --retention-days N --project PATH --session ID]
   echoregent models
@@ -44,7 +44,7 @@ async function main() {
     memory: { type: 'string', default: 'off' }, 'memory-dir': { type: 'string' },
     'replay-store': { type: 'string' }, 'meter-file': { type: 'string' },
     'retention-days': { type: 'string' }, project: { type: 'string' }, session: { type: 'string' },
-    dir: { type: 'string', multiple: true }, 'since-days': { type: 'string' }, 'price-as': { type: 'string' }, json: { type: 'boolean', default: false },
+    dir: { type: 'string', multiple: true }, 'since-days': { type: 'string' }, 'price-as': { type: 'string' }, until: { type: 'string' }, json: { type: 'boolean', default: false }, share: { type: 'boolean', default: false },
     probe: { type: 'boolean' }, model: { type: 'string' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'V' },
   } })
   if (values.version) { console.log('0.4.0'); return }
@@ -56,7 +56,15 @@ async function main() {
   if (command === 'audit') {
     const sinceDays = values['since-days'] === undefined ? undefined : Number(values['since-days'])
     if (sinceDays !== undefined && !(sinceDays > 0)) throw new Error('--since-days must be a positive number')
-    console.log(await runAudit({ dirs: values.dir, json: values.json, priceAs: values['price-as'], sinceDays }))
+    let until: number | undefined
+    if (values.until !== undefined) {
+      // Inclusive: the whole named UTC day.
+      const ms = /^\d{4}-\d{2}-\d{2}$/.test(values.until) ? Date.parse(`${values.until}T23:59:59.999Z`) : NaN
+      if (!Number.isFinite(ms)) throw new Error('--until must be a date like 2026-12-06')
+      until = ms / 60_000
+    }
+    if (values.json && values.share) throw new Error('--json and --share cannot be combined')
+    console.log(await runAudit({ dirs: values.dir, json: values.json, share: values.share, priceAs: values['price-as'], sinceDays, until }))
     return
   }
   if (command === 'unwrap') { console.log('Wrap makes no persistent client edits. Exit the wrapped client to stop its proxy; no configuration needs restoring.'); return }
