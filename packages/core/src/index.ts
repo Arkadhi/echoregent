@@ -14,8 +14,8 @@ import {
 import { ScopedMemory, scopeKey, type MemoryScope, type MemorySettings, type FactInput, type MemoryFact } from './memory.js'
 import { WikiMemory } from './wiki-memory.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 export { classify } from './classifier.js'
 export { evaluatePolicy } from './policy.js'
@@ -74,6 +74,8 @@ export interface EngineOptions {
   adaptiveCompression?: boolean
   projectWideMemory?: boolean
   autoLearnMemory?: boolean
+  /** File that keeps hashes of past compressions so restarts never change bytes the provider already cached. */
+  replayStorePath?: string
 }
 export interface ProcessResult<T> { request: T; policy: PolicyDecision; changed: boolean; reason: string; charactersRemoved: number }
 
@@ -95,6 +97,9 @@ export class EchoRegent {
   // Hashes only: no original/condensed content is retained between requests.
   private readonly priorTransforms = new Map<string, { outputHash: string; expiresAt: number }>()
   private readonly learners = new Map<string, ScopeLearnerContext>()
+  private readonly replayStorePath?: string
+  // One memory block per session: a block that changed between turns would invalidate the provider cache.
+  private readonly frozenMemory = new Map<string, { block: string; ids: string[] }>()
 
   constructor(options: EngineOptions = {}) {
     this.memory = new ScopedMemory(options.memory, options.now)
@@ -105,6 +110,37 @@ export class EchoRegent {
     this.adaptiveCompression = options.adaptiveCompression ?? false
     this.projectWideMemory = options.projectWideMemory ?? false
     this.autoLearnMemory = options.autoLearnMemory ?? false
+    this.replayStorePath = options.replayStorePath
+    if (this.replayStorePath && existsSync(this.replayStorePath)) {
+      let lines = 0
+      try {
+        const now = Date.now()
+        for (const line of readFileSync(this.replayStorePath, 'utf8').split('\n')) {
+          if (!line) continue
+          lines++
+          try {
+            const { k, h, e } = JSON.parse(line) as { k: string; h: string; e: number }
+            if (/^[0-9a-f]{64}$/.test(k) && /^[0-9a-f]{64}$/.test(h) && typeof e === 'number' && e > now) this.priorTransforms.set(k, { outputHash: h, expiresAt: e })
+          } catch { /* skip a torn line */ }
+        }
+        while (this.priorTransforms.size > 100_000) this.priorTransforms.delete(this.priorTransforms.keys().next().value!)
+      } catch { /* an unreadable store only means older results stay as sent */ }
+      // Compact when expired or duplicate lines dominate.
+      if (lines > 2 * this.priorTransforms.size + 1000) this.writeReplayStore([...this.priorTransforms], false)
+    }
+  }
+
+  /** Hashes only: the store never holds tool output, prompts or compressed text. */
+  private writeReplayStore(entries: Array<[string, { outputHash: string; expiresAt: number }]>, append: boolean) {
+    if (!this.replayStorePath) return
+    const text = entries.map(([k, v]) => JSON.stringify({ k, h: v.outputHash, e: v.expiresAt })).join('\n') + (entries.length ? '\n' : '')
+    try {
+      mkdirSync(dirname(this.replayStorePath), { recursive: true })
+      if (append) { appendFileSync(this.replayStorePath, text, { mode: 0o600 }); return }
+      const tmp = `${this.replayStorePath}.${process.pid}.tmp`
+      writeFileSync(tmp, text, { mode: 0o600 })
+      renameSync(tmp, this.replayStorePath)
+    } catch { /* best effort: the in-memory map still holds this process's history */ }
   }
 
   private resolveScope(scope?: MemoryScope): MemoryScope | undefined {
@@ -265,7 +301,13 @@ export class EchoRegent {
     let injectedTopSystem: unknown
 
     if (this.injectMemory && effectiveScope && !policy.protected) {
-      const contextBlock = this.compileContextBlock(effectiveScope, userQuery)
+      // Keyed by the caller's session even when memory is project-wide: each session keeps its own block.
+      const memoryKey = scopeKey(scope!)
+      const session = this.wikiMemory.sessionContextBlock(effectiveScope, userQuery, this.frozenMemory.get(memoryKey))
+      if (session.freeze) this.frozenMemory.set(memoryKey, session.freeze)
+      else this.frozenMemory.delete(memoryKey)
+      while (this.frozenMemory.size > 1024) this.frozenMemory.delete(this.frozenMemory.keys().next().value!)
+      const contextBlock = session.block
       if (contextBlock) {
         memoryInjected = true
         if (isAnthropicShape) {
@@ -290,6 +332,12 @@ export class EchoRegent {
       const turnCompressedSignatures = new Set<string>()
       const hash = (text: string) => createHash('sha256').update(text).digest('hex')
       const scopeId = effectiveScope ? scopeKey(effectiveScope) : 'unscoped'
+      const isToolOutput = (item: any) =>
+        (protocol === 'responses' && ['function_call_output', 'custom_tool_call_output'].includes(item?.type)) ||
+        (chatLike && (item?.role === 'tool' || (item?.role === 'user' && Array.isArray(item?.content) && item.content.some((p: any) => p?.type === 'tool_result'))))
+      // Parallel tool calls return several outputs at the end; all of them are new this turn.
+      let newFrom = items.length - 1
+      while (newFrom > 0 && isToolOutput(items[newFrom - 1]) && isToolOutput(items[newFrom])) newFrom--
       let next = items.map((item, index) => {
         const isAnthropicToolResult =
           chatLike &&
@@ -307,7 +355,7 @@ export class EchoRegent {
           const key = hash(JSON.stringify([scopeId, protocol, item.call_id ?? item.tool_call_id ?? item.id ?? index, partIndex, text]))
           const prior = this.priorTransforms.get(key)
           const replay = prior && prior.expiresAt > Date.now()
-          if (index !== items.length - 1 && !replay) return text
+          if (index < newFrom && !replay) return text
           eligible = true
           let compressed: string
           if (learnerCtx) {
@@ -340,7 +388,7 @@ export class EchoRegent {
           if (compressed === text) return text
           charactersRemoved += text.length - compressed.length
           if (!learnerCtx) {
-            pendingTransforms.push([key, { outputHash: hash(compressed), expiresAt: Date.now() + 86_400_000 }])
+            pendingTransforms.push([key, { outputHash: hash(compressed), expiresAt: Date.now() + 30 * 86_400_000 }])
           }
           return compressed
         }
@@ -410,7 +458,8 @@ export class EchoRegent {
       if (injectedTopSystem === undefined && priorMemoryStripped && isAnthropicShape && cleanedTopSystem === undefined) delete updatedRequest.system
       if (!memoryInjected && !priorMemoryStripped && payloadTokens(updatedRequest) >= payloadTokens(request)) return original('no-token-savings')
       for (const [key, value] of pendingTransforms) this.priorTransforms.set(key, value)
-      while (this.priorTransforms.size > 2048) this.priorTransforms.delete(this.priorTransforms.keys().next().value!)
+      while (this.priorTransforms.size > 100_000) this.priorTransforms.delete(this.priorTransforms.keys().next().value!)
+      if (pendingTransforms.length) this.writeReplayStore(pendingTransforms, true)
       
       let reason = ''
       if (memoryInjected && charactersRemoved > 0) {

@@ -152,6 +152,24 @@ export class WikiMemory {
   }
 
   /**
+   * Reuses one block per session so the provider cache survives, and rebuilds it only when a
+   * fact in it expired, was superseded or was forgotten, or when the session gets protected.
+   * New facts wait for the next session. A sensitive query still gets no memory that turn.
+   */
+  sessionContextBlock(scope: MemoryScope, queryText: string, frozen: { block: string; ids: string[] } | undefined, maxFacts = 5): { block: string; freeze?: { block: string; ids: string[] } } {
+    if (this.memory.isProtected(scope)) return { block: '' }
+    if (queryText.trim() && !evaluatePolicy(queryText).memory) return { block: '', freeze: frozen }
+    const facts = this.memory.getActiveFactsSync(scope)
+    if (frozen) {
+      const active = new Set(facts.map((fact) => fact.id))
+      if (frozen.ids.every((id) => active.has(id))) return { block: frozen.block, freeze: frozen }
+    }
+    const ranked = rankFacts(facts, queryText, maxFacts)
+    const block = formatContextBlock(ranked)
+    return { block, freeze: block ? { block, ids: ranked.map((fact) => fact.id) } : undefined }
+  }
+
+  /**
    * Autonomous zero-LLM-call continual fact extraction from incoming user turns.
    * Extracts durable architectural decisions, stack preferences, ports, migrations,
    * and explicit "remember that..." statements, and automatically supersedes

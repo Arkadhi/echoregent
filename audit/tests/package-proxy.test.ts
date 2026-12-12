@@ -138,7 +138,9 @@ describe('installed proxy contract', () => {
       expect(response.status).toBe(401)
       expect(await response.text()).toBe('{"error":{"message":"fixture auth failed"}}')
       expect((await fetch(`${proxy.baseUrl}/responses`, { method: 'POST', body: 'invalid' })).status).toBe(400)
-      expect((await fetch(`${proxy.baseUrl}/unknown`)).status).toBe(404)
+      // Other /v1 routes (count_tokens, models) now pass through to the provider; non-provider paths stay local 404s.
+      expect((await fetch(`${proxy.baseUrl}/unknown`)).status).toBe(401)
+      expect((await fetch(proxy.baseUrl.replace('/v1', '/unknown'))).status).toBe(404)
     } finally { await proxy.close(); await upstream.close() }
   })
 
